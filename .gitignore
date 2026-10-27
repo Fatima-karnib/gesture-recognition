@@ -1,0 +1,36 @@
+# macOS
+.DS_Store
+
+# Python / Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Editors
+.vscode/
+.idea/
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+*.bbl
+*.blg
+
+# Compiled reports and archives: rebuild them from the .tex sources
+# (to commit one anyway: git add -f path/to/file.pdf)
+*.pdf
+*.zip
+
+# Generated output: recreate it by running the scripts (see README)
+results/
+
+# Local notes, not part of the project
+CLAUDE.md
+RESEARCH_PLAN.md
