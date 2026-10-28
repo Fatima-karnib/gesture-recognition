@@ -9,3 +9,7 @@ data/session3/Circles.csv,s3_circle_r1,session3,2026-10-13,P1,circle,1,hand-held
 data/session3/Letter A.csv,s3_letterA_r1,session3,2026-10-13,P1,letter_A,1,hand-held,,,56.2,100,one repetition ≈ 3.75 s (ACF); ≈ 15 repetitions; irregular pauses (ACF peak 0.31)
 data/session3/Letter F.csv,s3_letterF_r1,session3,2026-10-13,P1,letter_F,1,hand-held,,,59.8,100,one repetition ≈ 4.7 s (ACF); ≈ 13 repetitions
 data/session3/Letter T.csv,s3_letterT_r1,session3,2026-10-13,P1,letter_T,1,hand-held,,,59.0,100,one repetition ≈ 3.2 s (ACF); ≈ 19 repetitions; set-up motion left after a 2 s trim (week 5)
+data/session4/s4_medley_r1.csv,s4_medley_r1,session4,2026-10-27,P1,medley,1,,,,137.3,100,several gestures in one file; order: vertical / horizontal / circle / letter_A / letter_F (times in s4_medley_r1.labels.csv); set-up motion in the first 1-2 s
+data/session4/s4_medley_r2.csv,s4_medley_r2,session4,2026-10-27,P1,medley,2,,,,74.4,100,several gestures in one file; order: circle / diagonal / letter_F (times in s4_medley_r2.labels.csv); set-up motion in the first 1-2 s
+data/session4/s4_medley_r3.csv,s4_medley_r3,session4,2026-10-27,P1,medley,3,,,,87.5,100,several gestures in one file; order: horizontal / letter_M / letter_M (times in s4_medley_r3.labels.csv); pauses at 54.7-58.2 s and 82.9-85.8 s
+data/session4/s4_medley_r4.csv,s4_medley_r4,session4,2026-10-27,P1,medley,4,,,,65.0,100,several gestures in one file; order: circle / diagonal / letter_L (times in s4_medley_r4.labels.csv); set-up motion in the first 1-2 s

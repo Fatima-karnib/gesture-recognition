@@ -1,0 +1,7 @@
+start_s,end_s,gesture
+0.0,1.0,setup
+1.0,30.0,circle
+30.0,43.0,diagonal
+43.0,44.0,idle
+44.0,64.5,letter_L
+64.5,64.97,setup

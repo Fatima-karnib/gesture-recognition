@@ -1,0 +1,12 @@
+start_s,end_s,gesture
+0.0,3.5,setup
+3.5,15.5,vertical
+15.5,32.0,horizontal
+32.0,64.5,circle
+64.5,67.5,idle
+67.5,72.0,setup
+72.0,105.0,letter_A
+105.0,107.0,setup
+107.0,110.0,idle
+110.0,135.5,letter_F
+135.5,137.3,setup
