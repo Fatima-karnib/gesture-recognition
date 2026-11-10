@@ -33,6 +33,8 @@ of the mixed file are split into k groups of similar windows (no names, no train
 k is chosen from the data (best silhouette) unless --k is given.
 Group 1 = the group seen first in the recording. You recognise the movements from the plot.
 Outputs: results/unlabeled_groups.csv, results/plots/11_unlabeled_groups.png
+With features made by motion_features.py --windowing segment, --drop-idle leaves the windows marked idle
+out of the clustering and shows them as group "idle".
 
 To compare many settings at once (window size, filters, algorithms...) use experiments.py.
 """
@@ -55,7 +57,7 @@ from sklearn.mixture import GaussianMixture
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
 
-from motion_features import META, UNLABELED_CSV, Settings, clean_all
+from motion_features import NON_FEATURES, UNLABELED_CSV, Settings, clean_all
 from motion_features import movement_colors
 
 # ----------------------------------------------------------------- CONFIG ---
@@ -90,7 +92,7 @@ def select_features(feat, exclude=(), include=(), norm=None):
     include / exclude are regex patterns on column names, e.g. "_mean$" or "^g".
     norm: "session" / "none" (default: NORM), see normalise_sessions."""
     y = feat["movement"].to_numpy()
-    X = feat.drop(columns=META, errors="ignore").replace([np.inf, -np.inf], np.nan)
+    X = feat.drop(columns=NON_FEATURES, errors="ignore").replace([np.inf, -np.inf], np.nan)
     if include:
         X = X.filter(regex="|".join(include))
     if exclude:
@@ -288,10 +290,13 @@ def cluster_unlabeled(path, a, k=None):
     out = []
     print(f"\nMixed recordings ({path}):")
     for rec, g in new.groupby("recording", sort=False):
-        X, _ = select_features(g, a.exclude, a.include)
-        if len(X) <= (k or 2):
-            print(f"  {rec}: only {len(X)} windows, not enough to split -> skipped")
+        # --drop-idle (the reports' option classes do not have it): idle windows are not clustered
+        idle = g[g.idle] if getattr(a, "drop_idle", False) and "idle" in g else g.iloc[:0]
+        g = g.drop(idle.index)
+        if len(g) <= (k or 2):
+            print(f"  {rec}: only {len(g)} windows, not enough to split -> skipped")
             continue
+        X, _ = select_features(g, a.exclude, a.include)
         n = k
         if n is None:
             n, scores = choose_k(X, a)
@@ -302,6 +307,8 @@ def cluster_unlabeled(path, a, k=None):
         # number the groups in the order they first appear: group 1 = what you did first
         order = {c: f"group {i + 1}" for i, c in enumerate(pd.unique(labels))}
         g = g[["recording", "t_start"]].assign(group=[order[c] for c in labels])
+        if len(idle):       # they still show in the csv and in plot_groups, as their own group
+            g = pd.concat([g, idle[["recording", "t_start"]].assign(group="idle")]).sort_values("t_start")
         Z = pipe[:-1].transform(X)
         print(f"  {rec}: silhouette {silhouette_score(Z, labels):.2f} (how clearly the groups differ, -1..1)")
         block = (g.group != g.group.shift()).cumsum()            # consecutive windows, same group
@@ -354,6 +361,9 @@ def parse_args():
     p.add_argument("--include", nargs="*", default=[], help='regex of features to keep, e.g. "^g" "corr"')
     p.add_argument("--unlabeled", default=UNLABELED_CSV,
                    help="windows of mixed recordings to split into groups (made by motion_features.py)")
+    p.add_argument("--drop-idle", action="store_true",
+                   help='mixed recordings: leave the windows marked idle out of the clustering and show them as '
+                        'group "idle" (needs features from motion_features.py --windowing segment)')
     return p.parse_args()
 
 
