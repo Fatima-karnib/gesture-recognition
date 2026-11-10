@@ -38,6 +38,8 @@ leave-one-session-out test). One session = one day.
 | `session1/` | 21 Sep 2026 | horizontal, vertical, circle (20 repetitions each, medium speed) |
 | `session2/` | 6 Oct 2026 | horizontal, vertical, and `20V_20H` (mixed: 20 vertical then 20 horizontal, unlabelled) |
 | `session3/` | 13 Oct 2026 | circle, letters A, F, T (drawn in the air) |
+| `session4/` | 27 Oct 2026 | 4 medleys (several gestures in one file), with hand-written `.labels.csv` |
+| `session5/` | 3 Nov 2026 | 3 mixed files where the two movements switch back and forth several times: `s5_medley_r1` (horizontal and vertical) with a `.labels.csv`; `s5_medley_r2` (diagonal and horizontal), unlabelled; `s5_medley_r3` (vertical / horizontal alternating, 5 blocks each, original name `V-H.csv`) with a `.labels.csv` |
 
 **`recordings.csv`** has one row per file: session, date, gesture, duration, repetitions and notes.
 Its `id` column gives each file a clean name (`s3_letterA_r1`). The original file names are
