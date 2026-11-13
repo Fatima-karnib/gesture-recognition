@@ -86,7 +86,6 @@ FILES = {   # empty = only the UNLABELED files below are used; uncomment to brin
 
 UNLABELED = [
     "data/session5/s5_medley_r1.csv",   # session 5 (3 Nov): horizontal / vertical, back and forth ("H and V.csv")
-    "data/session5/s5_medley_r2.csv",   # session 5 (3 Nov): diagonal / horizontal, back and forth ("D and H.csv")
     "data/session5/s5_medley_r3.csv",   # session 5 (3 Nov): vertical / horizontal alternating, 5 blocks each ("V-H.csv")
 ]
 UNLABELED_CSV = "results/unlabeled_features.csv"
@@ -771,13 +770,19 @@ def main():
           f"cut_start / cut_end = seconds trimmed at each end; window_sec = window length used):")
     print(report.to_string(float_format=lambda x: f"{x:.2f}"))
     check_quality(report, fs)
-    for name, r in report.rep_acf.items():
-        if r < 0.4:
-            print(f"  ! {name}: irregular repetitions (ACF peak {r:.2f}), rep_sec is only a rough estimate")
+    for name, r in report.iterrows():
+        if pd.isna(r.rep_sec):
+            print(f"  ! {name}: no clear repetition (no ACF peak above 0.3 between 0.5 and 8 s), "
+                  f"so this recording cannot set the window length")
+        elif r.rep_acf < 0.4:
+            print(f"  ! {name}: irregular repetitions (ACF peak {r.rep_acf:.2f}), rep_sec is only a rough estimate")
     check_edges(data, fs)
     if s.windowing == "segment":
         print(f"\nMixed recordings: windows inside ClaSP segments (ClaSP on {s.clasp_signal}), period method "
               f"{s.period_method} (window_sec above = one length per recording)")
+    elif s.window_sec is None and report.rep_sec.isna().all():
+        print(f"\nNo recording repeats clearly -> fallback window (WINDOW_FALLBACK): "
+              f"{WINDOW_FALLBACK:g} s for every recording")
     elif s.window_sec is None:
         print(f"\nWindow chosen automatically = longest repetition, rounded up: "
               f"{report.window_sec.max():g} s for every recording")
