@@ -32,7 +32,10 @@ Mixed recordings (UNLABELED in motion_features.py) are clustered ON THEIR OWN: t
 of the mixed file are split into k groups of similar windows (no names, no training files);
 k is chosen from the data (best silhouette) unless --k is given.
 Group 1 = the group seen first in the recording. You recognise the movements from the plot.
-Outputs: results/unlabeled_groups.csv, results/plots/11_unlabeled_groups.png
+Outputs: results/unlabeled_groups.csv, and per mixed recording in results/plots/:
+  11_unlabeled_groups_<recording>.png    signals over time, background = group of each window
+  12_unlabeled_clusters_<recording>.png  silhouette for each k (how k was chosen), and the windows in the
+                                         space the clustering saw, coloured by group
 With features made by motion_features.py --windowing segment, --drop-idle leaves the windows marked idle
 out of the clustering and shows them as group "idle".
 
@@ -71,6 +74,9 @@ NORM = "session"     # "session" = z-normalise every feature within each recordi
                      # the scaler (all sessions together: ARI 0.46 -> 0.79, see reports/week6);
                      # "none" = as in weeks 4-5. With one session both give the same clusters.
 STABILITY_RUNS = 20  # stability(): how many random 80 % subsets are re-clustered
+GROUP_SPAN = "centre"  # plot_groups: where each window's colour goes on the time axis (see group_spans).
+                       # "centre" = around the middle of the window, where its movement is;
+                       # "start" = from its start, one step long (weeks 4-7 reports: colours look half a window early)
 
 # clustering algorithms you can pick with --algo (add your own here)
 ALGORITHMS = {
@@ -230,9 +236,10 @@ def log_run(scores, args):
 
 
 # ------------------------------------------------------------ PLOTTING ------
-def plot_3d(X, y, pred, title, fname):
-    """Windows in 3D (PCA of the features): true movement vs cluster, errors marked x."""
-    Z = PCA(n_components=3).fit_transform(StandardScaler().fit_transform(X))
+def plot_3d(X, y, pred, title, fname, scaler="minmax"):
+    """Windows in 3D: true movement vs cluster, errors marked x. Scaled with the same scaler as the
+    clustering, then PCA 3D (= the space K-means on pca-3D sees)."""
+    Z = PCA(n_components=3).fit_transform(SCALERS[scaler]().fit_transform(X))
     colors = movement_colors(set(y) | set(pred))
     fig = plt.figure(figsize=(13, 6))
     for i, (lab, name) in enumerate([(y, "true movement"), (pred, "cluster")]):
@@ -283,13 +290,17 @@ def k_scores(X, a, ks=range(2, 7)):
 
 
 def cluster_unlabeled(path, a, k=None):
-    """Cluster each mixed recording on its own and show where each group occurs.
-    k = number of different movements in the recording; None = chosen with choose_k."""
+    """Cluster each mixed recording on its own and show where each group occurs (plot_groups).
+    k = number of different movements in the recording; None = chosen with choose_k.
+    Returns {recording: what plot_clusters needs}; main() draws those figures (the reports ignore them)."""
     new = pd.read_csv(path)
     data, _ = clean_all(Settings())         # cleaned signals, only for the plot
-    out = []
+    out, found = [], {}
     print(f"\nMixed recordings ({path}):")
     for rec, g in new.groupby("recording", sort=False):
+        if rec not in data:     # the features file is older than the UNLABELED list in motion_features.py
+            print(f"  {rec}: no longer in UNLABELED -> skipped (run motion_features.py to refresh {path})")
+            continue
         # --drop-idle (the reports' option classes do not have it): idle windows are not clustered
         idle = g[g.idle] if getattr(a, "drop_idle", False) and "idle" in g else g.iloc[:0]
         g = g.drop(idle.index)
@@ -297,49 +308,105 @@ def cluster_unlabeled(path, a, k=None):
             print(f"  {rec}: only {len(g)} windows, not enough to split -> skipped")
             continue
         X, _ = select_features(g, a.exclude, a.include)
-        n = k
-        if n is None:
-            n, scores = choose_k(X, a)
+        best, scores = choose_k(X, a)       # also with --k, for the left panel of plot_clusters
+        n = k or best
+        if k is None:
             print(f"  {rec}: {n} groups chosen without labels (silhouette per k: "
                   + ", ".join(f"{j}: {v:.2f}" for j, v in scores.items()) + ")")
         pipe = make_pipeline(a.algo, a.space, min(a.dims, len(X) - 1), a.scaler, n)
         labels = pipe.fit_predict(X)
+        window_sec = g.window_sec.iloc[0] if "window_sec" in g else None
         # number the groups in the order they first appear: group 1 = what you did first
         order = {c: f"group {i + 1}" for i, c in enumerate(pd.unique(labels))}
         g = g[["recording", "t_start"]].assign(group=[order[c] for c in labels])
+        Z = pipe[:-1].transform(X)
+        sil = silhouette_score(Z, labels)
+        found[rec] = dict(Z=Z, groups=g.group.to_numpy(), t_start=g.t_start.to_numpy(),
+                          silhouettes=scores, k=n, silhouette=sil)
         if len(idle):       # they still show in the csv and in plot_groups, as their own group
             g = pd.concat([g, idle[["recording", "t_start"]].assign(group="idle")]).sort_values("t_start")
-        Z = pipe[:-1].transform(X)
-        print(f"  {rec}: silhouette {silhouette_score(Z, labels):.2f} (how clearly the groups differ, -1..1)")
+        print(f"  {rec}: silhouette {sil:.2f} (how clearly the groups differ, -1..1)")
         block = (g.group != g.group.shift()).cumsum()            # consecutive windows, same group
         for _, b in g.groupby(block):
             print(f"    from {b.t_start.iloc[0]:5.1f} s  {b.group.iloc[0]}  ({len(b)} windows)")
         out.append(g)
-        plot_groups(rec, g, data.get(rec))
+        plot_groups(rec, g, data[rec], window_sec)
     if out:
         pd.concat(out).to_csv(GROUPS_CSV, index=False)
         print(f"  saved {GROUPS_CSV} and {OUT_DIR}/11_unlabeled_groups*.png")
+    return found
 
 
-def plot_groups(rec, g, df):
-    """Signals of the mixed recording, background coloured by the group of each window."""
-    colors = dict(zip(sorted(g.group.unique()), plt.get_cmap("Set2").colors))
-    step = g.t_start.diff().median() if len(g) > 1 else 1.0
+def group_colors(groups):
+    """The same colour for a group in every figure ('idle' sorts after 'group N', so it never shifts them)."""
+    return dict(zip(sorted(set(groups)), plt.get_cmap("Set2").colors))
+
+
+def group_spans(t_start, window_sec=None):
+    """Where each window is coloured on the time axis -> [(from, to), ...] in seconds.
+    Windows overlap, so each one gets one step (the time between window starts) of the axis:
+      GROUP_SPAN "centre" (needs window_sec): the step around the window's middle, so the colour sits where
+        the window's movement is; the first and last windows reach the start / end of the part analysed;
+      "start", or window_sec unknown: the first step of the window (the colour then looks about half a
+        window early, e.g. 1 s with 4 s windows and 50 % overlap)."""
+    t = np.asarray(t_start, float)
+    step = float(np.median(np.diff(t))) if len(t) > 1 else (window_sec or 1.0)
+    if GROUP_SPAN == "start" or window_sec is None:
+        return [(a, a + step) for a in t]
+    spans = [(m - step / 2, m + step / 2) for m in t + window_sec / 2]
+    spans[0] = (t[0], spans[0][1])
+    spans[-1] = (spans[-1][0], t[-1] + window_sec)
+    return spans
+
+
+def plot_groups(rec, g, df, window_sec=None):
+    """Signals of the mixed recording, background coloured by the group of each window (see group_spans)."""
+    colors = group_colors(g.group)
     fig, axs = plt.subplots(2, 1, figsize=(14, 6), sharex=True)
     for ax, cols, unit in [(axs[0], ["ax", "ay", "az"], "m/s²"), (axs[1], ["gx", "gy", "gz"], "rad/s")]:
-        for t, grp in zip(g.t_start, g.group):
-            ax.axvspan(t, t + step, color=colors[grp], alpha=0.5, lw=0)
+        for (start, end), grp in zip(group_spans(g.t_start, window_sec), g.group):
+            ax.axvspan(start, end, color=colors[grp], alpha=0.35, lw=0)
         if df is not None:
             for c in cols:
                 ax.plot(df.index.total_seconds(), df[c], lw=0.8, label=c)
         ax.set_ylabel(unit); ax.grid(alpha=0.3)
-    handles = [plt.Rectangle((0, 0), 1, 1, color=colors[grp], alpha=0.5) for grp in colors]
-    axs[0].legend(handles + axs[0].get_legend_handles_labels()[0],
-                  list(colors) + axs[0].get_legend_handles_labels()[1], loc="upper right", ncol=5, fontsize=8)
-    axs[1].legend(loc="upper right", ncol=3, fontsize=8)
+    # legends outside the plot, so they hide no signal
+    handles = [plt.Rectangle((0, 0), 1, 1, color=colors[grp], alpha=0.35) for grp in colors]
+    lines, names = axs[0].get_legend_handles_labels()
+    axs[0].legend(handles + lines, list(colors) + names, loc="upper left", bbox_to_anchor=(1.005, 1), fontsize=8)
+    axs[1].legend(loc="upper left", bbox_to_anchor=(1.005, 1), fontsize=8)
     axs[0].set_title(f"{rec} – accelerometer (background = group of each window)")
     axs[1].set_title(f"{rec} – gyroscope"); axs[1].set_xlabel("time since start of recording (s)")
     fig.tight_layout(); fig.savefig(f"{OUT_DIR}/11_unlabeled_groups_{rec}.png", dpi=130); plt.close(fig)
+
+
+def plot_clusters(rec, Z, groups, t_start, silhouettes, k, silhouette):
+    """How the groups of one mixed recording were found -> 12_unlabeled_clusters_<rec>.png
+    Left: silhouette for each number of groups k (choose_k keeps the highest); star = the k used.
+    Right: the windows in the space the clustering saw (its first two directions), coloured by group as in
+    plot_groups, joined in time order, labelled with their start time (s). Groups far apart = clear groups."""
+    P = PCA(n_components=2).fit_transform(Z)    # 2D view; for pca-3D this is its first two axes
+    fig, (left, right) = plt.subplots(1, 2, figsize=(14, 5.5), gridspec_kw={"width_ratios": [1, 1.7]})
+
+    ks = sorted(silhouettes)
+    left.plot(ks, [silhouettes[j] for j in ks], "o-", color="0.35")
+    left.plot(k, silhouette, "*", ms=18, color="tab:red", label=f"k = {k} used")
+    left.set_xticks(sorted(set(ks) | {k}))
+    left.set_xlabel("number of groups k"); left.set_ylabel("silhouette (-1..1, higher = clearer groups)")
+    left.set_title("How many groups? (no labels used)"); left.legend(); left.grid(alpha=0.3)
+
+    colors = group_colors(groups)
+    right.plot(P[:, 0], P[:, 1], color="0.8", lw=0.8, zorder=1)          # time order
+    for grp in colors:
+        m = groups == grp
+        right.scatter(P[m, 0], P[m, 1], s=80, color=colors[grp], edgecolor="k", label=grp, zorder=2)
+    right.scatter(*P[0], marker="s", s=220, facecolor="none", edgecolor="k", lw=1.5, label="first window", zorder=3)
+    for (x, y), t in zip(P, t_start):
+        right.annotate(f"{t:g}", (x, y), xytext=(8, 6), textcoords="offset points", fontsize=7, color="0.3")
+    right.set_xlabel("direction 1"); right.set_ylabel("direction 2"); right.grid(alpha=0.3)
+    right.set_title(f"{rec}: {len(P)} windows in the clustering space (silhouette {silhouette:.2f})")
+    right.legend(loc="upper left", bbox_to_anchor=(1.005, 1), fontsize=8)
+    fig.tight_layout(); fig.savefig(f"{OUT_DIR}/12_unlabeled_clusters_{rec}.png", dpi=130); plt.close(fig)
 
 
 # ---------------------------------------------------------------- MAIN ------
@@ -396,7 +463,7 @@ def cluster_labelled(feat, a):
     print("\nPer movement (recall = share of that movement's windows put in its own cluster):")
     print(classification_report(y, best_pred, digits=3, zero_division=0))
 
-    plot_3d(X, y, best_pred, name, "8_clustering_3d.png")
+    plot_3d(X, y, best_pred, name, "8_clustering_3d.png", a.scaler)
     plot_confusion(y, best_pred, f"{name} vs true movement", "9_confusion.png")
     print(f"Saved {RESULTS_CSV}, added this run to {LOG_CSV}, plots in ./{OUT_DIR}/")
 
@@ -416,7 +483,11 @@ def main():
     if mixed:
         # k = number of different movements you did in the mixed recording
         # (--k; default: chosen per recording from the data, without labels)
-        cluster_unlabeled(a.unlabeled, a, a.k)
+        found = cluster_unlabeled(a.unlabeled, a, a.k)
+        for rec, r in found.items():
+            plot_clusters(rec, **r)
+        if found:
+            print(f"  saved {OUT_DIR}/12_unlabeled_clusters*.png")
 
 
 if __name__ == "__main__":
