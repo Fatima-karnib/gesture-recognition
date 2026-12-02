@@ -1,17 +1,11 @@
 """
-Run a grid of experiments: every combination of cleaning / window settings x
-clustering pipelines x feature sets, and score each one.
+Grid of experiments: cleaning / window settings x clustering pipelines x feature sets, each one scored.
 
-Edit the GRID below (add / remove values), then run:
     python experiments.py
-    python experiments.py --windows 4 5 6          # quick override of the window sizes
-Outputs:
-    results/experiments.csv              one row per experiment, sorted by ARI
-    results/plots/10_window_size.png     ARI vs window size for each method
+    python experiments.py --windows 4 5 6
 
-Note: with many combinations, the best row is partly luck on these few recordings.
-Prefer settings that are good across neighbouring values (a flat region of the
-plot) over a single lucky peak, and confirm on new recordings.
+Writes results/experiments.csv (sorted by ARI) and results/plots/10_window_size.png. With many combinations
+the best row is partly luck, so prefer settings that are good across neighbouring values.
 """
 
 import argparse
@@ -26,7 +20,6 @@ from clustering import evaluate
 
 # ------------------------------------------------------------------ GRID ----
 # cleaning + windowing (motion_features.Settings fields)
-# (week 4: windows >= one repetition work best; denoising off was never better)
 SIGNAL_GRID = {
     "window_sec": [3.0, 4.0, 5.0, 6.0, 8.0],
     "overlap":    [0.5],
@@ -48,7 +41,7 @@ FEATURE_SETS = {
     "all": {},
     "time": {"include": TIME},
     "time + corr": {"include": TIME + [r"^corr_"]},
-    # only |a|, |w| and SMA: the same whatever way the phone is held (week 4 limitation)
+    # only |a|, |w| and SMA: independent of how the phone is held
     "orientation-free": {"include": [r"^(acc|gyr)_"]},
 }
 # ---------------------------------------------------------------------------

@@ -8,9 +8,11 @@ matplotlib==3.10.6
 seaborn==0.13.2
 scikit-learn==1.7.2
 statsmodels==0.14.5
-ipykernel==6.31.0   # only needed to run notebooks/eda.ipynb
-# Only for motion_features.py --windowing segment. claspy needs Python <= 3.12, so on 3.13 it is skipped.
-# To use it, make a second environment; the same command then installs it:
+torch==2.14.0        # only for limu.py (pretrained LIMU-BERT-X) and the autoencoder tokens in tokens.py
+
+# Segmentation (ClaSP / ClaSS / CLaP: motion_features.py --windowing segment, class_clap.py).
+# claspy needs Python <= 3.12, so on 3.13 it is skipped. To use it, make a second environment;
+# the same command then installs it:
 #   conda create -n gluvn-clasp python=3.12
 #   conda activate gluvn-clasp
 #   pip install -r requirements.txt

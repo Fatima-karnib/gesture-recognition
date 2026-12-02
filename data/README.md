@@ -42,17 +42,17 @@ leave-one-session-out test). One session = one day.
 | `session4/` | 27 Oct 2026 | 4 medleys (several gestures in one file), with hand-written `.labels.csv` |
 | `session5/` | 3 Nov 2026 | 2 mixed files where the two movements switch back and forth several times: `s5_medley_r1` (horizontal and vertical) with a `.labels.csv`; `s5_medley_r3` (vertical / horizontal alternating, 5 blocks each, original name `V-H.csv`) with a `.labels.csv`. (A third file, `s5_medley_r2`, diagonal and horizontal, unlabelled, was removed.) |
 | `pilot/` | 14 + 17 Nov 2026 | **Not one day, not a session for training or testing.** 14 Nov, hand-held: vertical, horizontal, circle, diagonal, letters A and L (1 take each, about 45 s) and `pilot_letterL_once` (a single L, 5.3 s, too short for the 3 s trims). 17 Nov, strapped: 2 idle files (about 50 s). Used to check the new file format and edges before sessions 6–9. |
-| `session6/`–`session9/` | to record | New protocol (below), 4 different days. **`session9/` is the test day**: not loaded, plotted or scored until the student says "final run". |
+| `session6/`–`session9/` | not recorded yet | Planned next step: the new protocol below, on 4 different days, with `session9/` kept as an untouched test day. |
 
 **`recordings.csv`** has one row per file: session, date, gesture, duration, repetitions and notes.
 Its `id` column gives each file a clean name (`s3_letterA_r1`). The original file names are
-kept because the code and the weekly reports refer to them.
+kept because the code refers to them.
 
-## Adding a new session (protocol for sessions 6–9)
+## Adding a new session (planned protocol for sessions 6–9)
 
 One session = one day, all files recorded that day, phone strapped to the back of the hand
 (screen up, top towards the fingers, same position every day), Physics Toolbox recording **linear acceleration +
-gyroscope + gravity** at 100 Hz, metronome at 60 BPM. Full plan: `claude/claude_code_handoff.md`, section 3.
+gyroscope + gravity** at 100 Hz, metronome at 60 BPM.
 
 | Files | Count | Length | Content |
 |---|---|---|---|

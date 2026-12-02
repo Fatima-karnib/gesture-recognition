@@ -1,58 +1,16 @@
 """
-Feature extraction & visualisation for accelerometer + gyroscope recordings
-of three movement types: horizontal, vertical, circle.
+Feature extraction for accelerometer + gyroscope recordings.
 
-PIPELINE
---------
-  1. load        CSV -> table indexed by time, sorted, no duplicated timestamps
-  2. resample    regular 1/fs grid + interpolation (as in the EDA notes)
-  3. denoise     median filter (spikes) + low-pass filter (noise)
-  4. trim        cut set-up motion, still phone and filter edges at start / end
-                 (fixed TRIM_SEC seconds, or automatic: finds where the movement starts and ends)
-  5. magnitudes  |a| and |w|, independent of how the phone is held
-  6. windows     overlapping slices of WINDOW_SEC seconds
-  7. features    one row of numbers per window -> results/features.csv
-EDA (from the notes): autocorrelation (ACF) gives the duration of one repetition.
+Pipeline: load CSV -> resample to a regular grid -> denoise (median + low-pass) -> trim both ends ->
+add the magnitudes |a| and |w| -> overlapping windows -> 80 features per window -> results/features.csv.
 
-USAGE
------
-1. List your CSV files per movement in FILES below.
-2. Edit COLUMNS so the names match the headers in your CSVs.
-3. Run:  python motion_features.py
-   Plots are saved into ./results/plots/ and features into results/features.csv
+    python motion_features.py                       # settings from CONFIG below
+    python motion_features.py --window 6 --cutoff 5
+    python motion_features.py --windowing segment   # mixed recordings: windows inside ClaSP segments
+    python motion_features.py --help
 
-ADDING DATA
------------
-- another recording of a movement -> add its path to that movement's list
-- a whole folder of recordings    -> use a pattern, e.g. "data/circle/*.csv"
-- a new movement                  -> add a new key, e.g. "diagonal": ["data/diag1.csv"]
-Every file name must be unique, even across folders (the name without .csv identifies the
-recording), e.g. data/session3/s3_circle_01.csv.
-Paths are relative to this script's folder. Every file must have the time column
-and the six sensor columns of COLUMNS; the sampling rate may differ between files.
-Windows never cross from one file into another, and features.csv records which
-file each window came from (column "recording").
-
-EXPERIMENTS
------------
-Every setting below can be changed from the command line without editing the file:
-    python motion_features.py --window 6 --overlap 0.75 --cutoff 5   # default window: auto
-    python motion_features.py --help            # list all options
-or from another script (see experiments.py):
-    from motion_features import Settings, build_features
-    feat = build_features(Settings(window_sec=1.0, cutoff_hz=5))
-
-SEGMENT WINDOWING (off by default, for mixed recordings)
------------------
-    python motion_features.py --windowing segment --period suss --trim 3.5 2
-Over a whole mixed recording the repetition period is dominated by the fast gestures (week 7: 2 s, while
-the slow ones need about 5 s). With --windowing segment, each mixed recording is cut at its gesture
-boundaries (ClaSP, no labels), the period is measured inside each segment, and the longest one, rounded
-up to 0.5 s, is the window length for that whole recording. Windows stay inside one segment. Every window
-also gets the columns 'segment' (its number) and 'idle' (phone still). Needs claspy (see requirements.txt).
-
-Requires: numpy, pandas, scipy, matplotlib, seaborn, scikit-learn, statsmodels
-    pip install numpy pandas scipy matplotlib seaborn scikit-learn statsmodels
+From another script: build_features(Settings(window_sec=5.0)). Recordings are listed in FILES (labelled) and
+UNLABELED (mixed); every file name must be unique, and the folder name is the session.
 """
 
 import argparse
@@ -76,17 +34,13 @@ from statsmodels.graphics.tsaplots import plot_acf
 from statsmodels.tsa.stattools import acf
 
 
-FILES = {   # empty = only the UNLABELED files below are used; uncomment to bring session 3 back
-    # "circle":   ["data/session3/Circles.csv"],
-    # "letter_A": ["data/session3/Letter A.csv"],
-    # "letter_F": ["data/session3/Letter F.csv"],
-    # "letter_T": ["data/session3/Letter T.csv"],
+FILES = {   # movement -> CSV files; empty = only UNLABELED, e.g. "circle": ["data/session3/Circles.csv"]
 }
 
 
 UNLABELED = [
-    "data/session5/s5_medley_r1.csv",   # session 5 (3 Nov): horizontal / vertical, back and forth ("H and V.csv")
-    "data/session5/s5_medley_r3.csv",   # session 5 (3 Nov): vertical / horizontal alternating, 5 blocks each ("V-H.csv")
+    "data/session5/s5_medley_r1.csv",   # horizontal / vertical, back and forth
+    "data/session5/s5_medley_r3.csv",   # vertical / horizontal, 5 blocks each
 ]
 UNLABELED_CSV = "results/unlabeled_features.csv"
 
@@ -103,37 +57,20 @@ DENOISE = True     # set False to skip filtering entirely
 MED_KERNEL = 5     # median filter size (odd number, 1 = off) - removes spikes
 CUTOFF_HZ = 10.0   # low-pass cutoff; hand motion is < 3 Hz, noise is > 10 Hz
 FILT_ORDER = 4     # Butterworth filter order
-TRIM_SEC = 3.0     # seconds cut from the start and end of each recording (2 s left set-up motion
-                   # in verticale_motion and Letter T, week 5). Two numbers (start, end) = different
-                   # cuts, e.g. (3.5, 2.0) (week 7: the medley starts need 3.5 s, the ends only 2 s).
-                   # None = automatic: cut until the
-                   # movement really starts / after it really ends (see find_movement). The automatic
-                   # trim needs the phone held still at both ends; without that it misses the phone
-                   # being moved into position (20V_20H: 4 groups instead of 2, week 6)
-EDGE_RATIO = 1.5   # set-up motion = a burst this many times stronger than the strongest normal
-                   # motion of the recording (cut by the automatic trim, warned about otherwise)
-STILL_RATIO = 0.35 # automatic trim: motion level below this fraction of the normal level = the phone
-                   # is held still (movement not started yet / already over)
+TRIM_SEC = 3.0     # seconds cut at each end; a pair = (start, end); None = automatic (find_movement)
+EDGE_RATIO = 1.5   # set-up motion = a burst this many times stronger than normal motion
+STILL_RATIO = 0.35  # automatic trim: below this share of the normal motion = phone held still
 MIN_TRIM_SEC = 0.5 # automatic trim: always cut at least this much (filter edge artefacts)
 MAX_TRIM_SEC = 6.0 # automatic trim: never cut more than this per side (nor into the middle 60 %)
 MAX_GAP_SEC = 0.1  # warn if a recording has holes longer than this (they get interpolated)
 
 # windows
-WINDOW_SEC = None  # length of each analysis window in seconds;
-                   # None = automatic: the repetition period (ACF) of every recording is measured and
-                   #   the longest one, rounded up to 0.5 s, is used for all, so every window holds at
-                   #   least one full repetition of whichever movement it contains;
-                   # "each" = every recording gets its own repetition period, rounded up to 0.5 s
-                   #   (worse clustering: different movements are then measured over different
-                   #   durations, e.g. ARI 0.78 vs 0.97 on session 3)
+WINDOW_SEC = None  # None = longest repetition of all recordings, rounded up to 0.5 s; "each" = per recording
 WINDOW_FALLBACK = 4.0   # used when no recording repeats clearly
-OVERLAP = 0.5      # 50 % overlap between windows (long windows -> overlap keeps enough windows)
-WINDOWING = "fixed"     # "fixed" = slide over the whole recording; "segment" = mixed recordings are first
-                        # cut at their gesture boundaries, and windows stay inside one segment (see segments)
-PERIOD_METHOD = "acf"   # windowing "segment": how the period of a segment is measured (see period):
-                        # "acf" = repetition(), "suss" / "fft" = claspy's estimators
-CLASP_SIGNAL = "gyr_mag"  # windowing "segment": what ClaSP looks at: "gyr_mag" = |w| (one signal, no direction),
-                          # "axes" = the six sensor axes together (keeps the direction of the movement)
+OVERLAP = 0.5      # 50 % overlap between windows
+WINDOWING = "fixed"     # "fixed" = whole recording; "segment" = inside the ClaSP segments of mixed recordings
+PERIOD_METHOD = "acf"   # windowing "segment": period estimator, "acf", "suss" or "fft"
+CLASP_SIGNAL = "gyr_mag"  # windowing "segment": ClaSP input, "gyr_mag" or "axes"
 
 OUT_DIR = "results/plots"
 # ---------------------------------------------------------------------------
@@ -142,7 +79,7 @@ BASE_DIR = Path(__file__).resolve().parent
 AXES = ["ax", "ay", "az", "gx", "gy", "gz"]
 CHANNELS = AXES + ["acc_mag", "gyr_mag"]
 META = ["movement", "recording", "session", "t_start", "window_sec"]   # non-feature columns of features.csv
-# ... plus the columns only windowing "segment" adds (kept apart: the week-4 report drops META without errors="ignore")
+# columns only windowing "segment" adds (kept out of META for the week-4 report)
 NON_FEATURES = META + ["segment", "idle"]
 CLASP_SIGNALS = {"gyr_mag": ["gyr_mag"], "axes": AXES}
 UNKNOWN = "unlabeled"                          # 'movement' value of the UNLABELED files
@@ -158,8 +95,7 @@ def movement_colors(labels):
 
 @dataclass(frozen=True)
 class Settings:
-    """All the knobs of the pipeline in one place. The defaults are the CONFIG
-    values above; override any of them per run, e.g. Settings(window_sec=1.0)."""
+    """All pipeline settings; the defaults come from CONFIG above, e.g. Settings(window_sec=1.0)."""
     window_sec: float | str | None = WINDOW_SEC   # None = automatic, "each" (see window_lengths)
     overlap: float = OVERLAP
     denoise: bool = DENOISE
@@ -178,8 +114,7 @@ class Settings:
 
 # ------------------------------------------------------------- CLEANING -----
 def load(path):
-    """1. CSV -> sensor table indexed by elapsed time, following the EDA notes:
-    time column -> index -> sort -> drop duplicated timestamps."""
+    """CSV -> sensor table indexed by elapsed time, sorted, without duplicated timestamps."""
     df = pd.read_csv(path, comment=COMMENT_CHAR)
     df = df.rename(columns={v: k for k, v in COLUMNS.items()})
     missing = [a for a in ["time"] + AXES if a not in df.columns]
@@ -200,14 +135,12 @@ def sampling_rate(df):
 
 
 def resample(df, fs):
-    """2. Put the samples on a regular grid (the phone timestamps jitter between ~2
-    and ~30 ms; filters and FFT features assume constant spacing).
-    Same idea as asfreq('h') + interpolate in the notes, at 1/fs instead of 1 hour."""
+    """Resample onto a regular 1/fs grid (phone timestamps jitter between about 2 and 30 ms)."""
     return df.resample(pd.Timedelta(seconds=1 / fs)).mean().interpolate("time").dropna()
 
 
 def denoise(df, fs, cutoff=CUTOFF_HZ, order=FILT_ORDER, med_kernel=MED_KERNEL):
-    """3. Median filter (spikes) then zero-phase low-pass, on the WHOLE recording."""
+    """Median filter (spikes), then zero-phase low-pass, on the whole recording."""
     if cutoff >= fs / 2:
         raise ValueError(f"cutoff={cutoff} Hz must be below Nyquist ({fs / 2:.1f} Hz)")
     if med_kernel > 1 and med_kernel % 2 == 0:
@@ -223,9 +156,8 @@ def denoise(df, fs, cutoff=CUTOFF_HZ, order=FILT_ORDER, med_kernel=MED_KERNEL):
 
 
 def motion_level(df, fs):
-    """How much the phone moves at each sample, relative to the normal level of this recording: std of
-    each axis over 0.5 s, summed per sensor, divided by its median in the middle 60 %, then averaged over
-    accelerometer and gyroscope. Below STILL_RATIO = the phone is held still."""
+    """Motion relative to this recording's normal level (rolling std over 0.5 s, both sensors).
+    Below STILL_RATIO = the phone is held still."""
     t = (df.index - df.index[0]).total_seconds().to_numpy()
     mid = (t > 0.2 * t[-1]) & (t < 0.8 * t[-1])
     half = int(0.5 * fs)
@@ -237,14 +169,8 @@ def motion_level(df, fs):
 
 
 def find_movement(df, fs):
-    """4. Automatic trim: how many seconds to cut at the start and at the end so that only the
-    real movement is left. From each end, at most MAX_TRIM_SEC inwards, it looks for
-      - set-up motion: a burst EDGE_RATIO x stronger than the strongest normal motion (99th
-        percentile of the middle 60 %), measured like check_edges (std of |w| over 0.5 s);
-      - still phone: motion level (std of each axis over 0.5 s, accelerometer and gyroscope
-        each relative to their middle 60 %) below STILL_RATIO of the normal level,
-    and cuts right after the last one it finds (at least MIN_TRIM_SEC).
-    Returns (start cut, end cut) in seconds."""
+    """Automatic trim: seconds to cut at (start, end) so that only the real movement is left.
+    From each end (at most MAX_TRIM_SEC inwards) it cuts after the last set-up burst or still phone it finds."""
     t = (df.index - df.index[0]).total_seconds().to_numpy()
     mid = (t > 0.2 * t[-1]) & (t < 0.8 * t[-1])
     half = int(0.5 * fs)
@@ -275,7 +201,7 @@ def trim(df, trim_sec=TRIM_SEC, fs=None):
 
 
 def add_magnitudes(df):
-    """5. Magnitude signals are orientation independent -> very useful."""
+    """Add |a| and |w|, which do not depend on how the phone is held."""
     df = df.copy()
     df["acc_mag"] = np.sqrt(df.ax**2 + df.ay**2 + df.az**2)
     df["gyr_mag"] = np.sqrt(df.gx**2 + df.gy**2 + df.gz**2)
@@ -284,15 +210,8 @@ def add_magnitudes(df):
 
 # ------------------------------------------------------------------ EDA -----
 def repetition(df, fs, max_sec=8.0, min_sec=0.5, min_acf=0.3, with_strength=False):
-    """Duration of one repetition, from the autocorrelation (ACF, see the EDA notes):
-    the ACF peaks again after one full cycle. All six axes are checked and the one
-    with the clearest repetition (highest ACF peak) is kept.
-    Peaks before min_sec are ignored (a hand cannot repeat a gesture that fast; short
-    lags only show noise), and peaks below min_acf do not count (e.g. holding still).
-    Returns (seconds, axis); seconds is NaN when no axis repeats clearly.
-    with_strength=True also returns the ACF peak (0..1): below ~0.4 the repetitions are
-    irregular and the duration is only a rough estimate.
-    A window shorter than this only sees part of the movement."""
+    """Duration of one repetition from the autocorrelation, on the axis that repeats most clearly.
+    Returns (seconds, axis), seconds = NaN when nothing repeats; with_strength=True also returns the ACF peak."""
     nlags = min(int(max_sec * fs), len(df) - 1)
     best = (np.nan, AXES[0], 0.0)
     for c in AXES:
@@ -306,10 +225,7 @@ def repetition(df, fs, max_sec=8.0, min_sec=0.5, min_acf=0.3, with_strength=Fals
 
 
 def period(df, fs, method=PERIOD_METHOD):
-    """Duration of one repetition in seconds; NaN when there is none.
-    "acf": repetition() above (checks all six axes). "suss", "fft": claspy's estimators, which return
-    samples, so divided by fs. They take one signal, so they run on gyr_mag (the same however the phone
-    is held). When suss finds no answer (its search can run past the end of a short signal) -> NaN."""
+    """Duration of one repetition in s (NaN if none): "acf" = repetition(), "suss" / "fft" = claspy on gyr_mag."""
     if method == "acf":
         return repetition(df, fs)[0]
     from claspy.window_size import dominant_fourier_frequency, suss    # only needed here (see requirements.txt)
@@ -322,20 +238,14 @@ def period(df, fs, method=PERIOD_METHOD):
 
 @lru_cache(maxsize=None)
 def _change_points(signal, dims, method):
-    """ClaSP change points (sample positions) of a signal given as bytes, with `dims` columns. Cached because
-    ClaSP is slow and both window_lengths and build_features need them; bytes because an array cannot be a
-    cache key."""
+    """ClaSP change points of a signal given as bytes (cached because ClaSP is slow; bytes can be a cache key)."""
     from claspy.segmentation import BinaryClaSPSegmentation            # only needed here (see requirements.txt)
     x = np.frombuffer(signal).reshape(-1, dims).copy()
     return tuple(int(c) for c in BinaryClaSPSegmentation(window_size=method).fit_predict(x))
 
 
 def segments(df, fs, method=PERIOD_METHOD, signal=CLASP_SIGNAL):
-    """Cut one recording at its gesture boundaries with ClaSP, without labels -> [(start_s, end_s), ...] in
-    seconds since the start of the raw file, like t_start and the labels. signal = what ClaSP looks at
-    (CLASP_SIGNALS). ClaSP uses half of the period from `method` as its window (with several signals: the
-    smallest over them), and its shortest segment is 5 x that window, so short idle parts do not get a
-    segment of their own (that is what mark_idle is for)."""
+    """Cut one recording at its gesture boundaries with ClaSP, without labels -> [(start_s, end_s), ...]."""
     t = df.index.total_seconds().to_numpy()
     x = df[CLASP_SIGNALS[signal]].to_numpy(float)
     cuts = _change_points(x.tobytes(), x.shape[1], method)
@@ -344,9 +254,7 @@ def segments(df, fs, method=PERIOD_METHOD, signal=CLASP_SIGNAL):
 
 
 def segment_window(df, fs, method=PERIOD_METHOD, signal=CLASP_SIGNAL):
-    """Window length of one mixed recording: the longest period over its segments, rounded up to 0.5 s
-    (the same rule as auto_window). One length for the whole recording: --window each showed that
-    different lengths hurt. Segments with no clear repetition are ignored; none at all -> WINDOW_FALLBACK."""
+    """Window length of one mixed recording: its longest segment period, rounded up to 0.5 s."""
     t = df.index.total_seconds().to_numpy()
     reps = [period(df[(t >= a) & (t < b)], fs, method) for a, b in segments(df, fs, method, signal)]
     reps = [r for r in reps if not np.isnan(r)]
@@ -354,21 +262,13 @@ def segment_window(df, fs, method=PERIOD_METHOD, signal=CLASP_SIGNAL):
 
 
 def auto_window(data, fs):
-    """2.3 Window length from the repetition period: the longest repetition of all
-    recordings, rounded up to 0.5 s, so every window holds one full repetition of any movement
-    (the movement of a window is unknown when clustering, so one length must fit all)."""
+    """Longest repetition of all recordings, rounded up to 0.5 s, so every window holds one full repetition."""
     reps = [r for r in (repetition(df, fs)[0] for df in data.values()) if not np.isnan(r)]
     return float(np.ceil(max(reps) * 2) / 2) if reps else WINDOW_FALLBACK
 
 
 def window_lengths(data, fs, window_sec=WINDOW_SEC, windowing=WINDOWING, method=PERIOD_METHOD, signal=CLASP_SIGNAL):
-    """2.3 Window length of every recording -> {recording: seconds}.
-    window_sec = a number: that length for all; None (automatic): auto_window for all;
-    "each": each recording's own repetition period, rounded up to 0.5 s, so every window holds
-    at least one full repetition of its movement. Uses no labels (the period comes from the
-    signal). Mixed recordings hold several movements, so they get auto_window; so does a
-    recording that does not repeat clearly.
-    windowing "segment" (with None or "each"): a mixed recording gets segment_window instead."""
+    """Window length of every recording -> {recording: seconds} (see WINDOW_SEC and WINDOWING)."""
     if window_sec not in (None, "each"):
         return {name: float(window_sec) for name in data}
     longest = auto_window(data, fs)
@@ -388,10 +288,8 @@ def window_lengths(data, fs, window_sec=WINDOW_SEC, windowing=WINDOWING, method=
 
 
 def check_edges(data, fs, ratio=EDGE_RATIO, edge_sec=1.5):
-    """2.2 Is the trimming enough? Compares the motion in the first / last edge_sec seconds
-    left after trimming with the strongest normal motion of the recording (99th percentile of
-    the middle 60 %). A much stronger burst at an edge = set-up motion that was not cut.
-    Returns {recording: (start ratio, end ratio)}."""
+    """Motion in the first / last edge_sec seconds after trimming, relative to the strongest normal motion.
+    A high ratio = set-up motion that was not cut. Returns {recording: (start ratio, end ratio)}."""
     out = {}
     for name, df in data.items():
         lvl = df.gyr_mag.rolling(int(0.5 * fs), center=True, min_periods=1).std().to_numpy()
@@ -407,7 +305,7 @@ def check_edges(data, fs, ratio=EDGE_RATIO, edge_sec=1.5):
 
 # ------------------------------------------------------------- FEATURES -----
 def window_features(w, fs):
-    """7. Compute features for one window (DataFrame slice)."""
+    """Features of one window (DataFrame slice)."""
     f = {}
     for c in CHANNELS:
         x = w[c].to_numpy()
@@ -427,8 +325,7 @@ def window_features(w, fs):
         # divided by its maximum (log2 of the number of frequency bins): 0..1 for any window length
         f[f"{c}_spec_entropy"] = -np.sum(p * np.log2(p + 1e-12)) / np.log2(len(p))
 
-    # cross-axis correlations: key for telling circle (axes out of phase) apart
-    # (a flat axis has no defined correlation -> 0 instead of NaN)
+    # cross-axis correlations (a flat axis gives 0 instead of NaN)
     for a, b in [("ax", "ay"), ("ax", "az"), ("ay", "az"), ("gx", "gy"), ("gx", "gz"), ("gy", "gz")]:
         f[f"corr_{a}_{b}"] = np.nan_to_num(w[a].corr(w[b]))
 
@@ -440,9 +337,7 @@ def window_features(w, fs):
 
 
 def extract(df, fs, label, window_sec=WINDOW_SEC, overlap=OVERLAP, segments=None):
-    """6. Slide a window over the recording, one feature row per window.
-    segments = [(start_s, end_s), ...]: slide inside each one separately, so no window crosses a boundary,
-    and add the column 'segment' (its number, from 1). A segment shorter than the window gives no window."""
+    """Slide a window over the recording, one feature row per window; with segments, inside each segment."""
     n = int(round(window_sec * fs))
     if n < 8:
         raise ValueError(f"window_sec={window_sec} gives only {n} samples; use a longer window")
@@ -459,9 +354,7 @@ def extract(df, fs, label, window_sec=WINDOW_SEC, overlap=OVERLAP, segments=None
 
 
 def mark_idle(part, df, fs):
-    """Add the column 'idle' to the windows of one recording (they need t_start and window_sec): True when
-    the phone is still during most of the window (median motion_level below STILL_RATIO). Only low motion
-    counts: "no clear repetition" is not idle, because the letters A and F of s4_medley_r1 have none."""
+    """Add the column 'idle': True when the median motion_level of the window is below STILL_RATIO."""
     level = motion_level(df, fs)
     first = np.searchsorted(df.index.total_seconds().to_numpy(), part.t_start.to_numpy())
     n = int(round(part.window_sec.iloc[0] * fs))
@@ -471,8 +364,7 @@ def mark_idle(part, df, fs):
 # -------------------------------------------------------------- PIPELINE ----
 @lru_cache(maxsize=None)
 def recordings():
-    """FILES + UNLABELED -> {recording name: (movement, path)}.
-    The name is the file name without .csv; unlabeled files get movement = UNKNOWN."""
+    """FILES + UNLABELED -> {recording name: (movement, path)}; the name is the file name without .csv."""
     recs = {}
     for label, patterns in {**FILES, UNKNOWN: UNLABELED}.items():
         for pattern in [patterns] if isinstance(patterns, str) else patterns:
@@ -491,8 +383,7 @@ def recordings():
 
 @lru_cache(maxsize=None)
 def load_all(fs=None):
-    """Load + resample every file once (cached: experiments reuse it).
-    Returns ({recording: DataFrame}, fs, quality report)."""
+    """Load and resample every file once (cached). Returns ({recording: DataFrame}, fs, quality report)."""
     raw = {name: load(path) for name, (_, path) in recordings().items()}
     report = pd.DataFrame({
         name: {"movement": recordings()[name][0],
@@ -521,7 +412,7 @@ def check_quality(report, fs):
 
 
 def clean_all(s: Settings = Settings()):
-    """Steps 1-5 for every file -> ({recording: cleaned DataFrame}, fs)."""
+    """Load, resample, denoise, trim and add magnitudes for every file -> ({recording: DataFrame}, fs)."""
     # the window settings do not affect cleaning: drop them so the cache is shared
     return _clean_all(replace(s, window_sec=0, overlap=0, windowing=WINDOWING, period_method=PERIOD_METHOD,
                               clasp_signal=CLASP_SIGNAL))
@@ -548,11 +439,8 @@ def session_of(name):
 
 
 def build_features(s: Settings = Settings(), verbose=False, labeled=True):
-    """Settings -> one row of features per window, plus the 'movement' label, the
-    'recording' (file) it came from, its 'session' (folder) and its start time 't_start'.
-    labeled=True: the FILES recordings; labeled=False: the UNLABELED ones.
-    Each file is windowed separately. windowing "segment": mixed recordings are windowed inside their
-    segments (column 'segment'), and all windows are marked (column 'idle')."""
+    """Settings -> one feature row per window, with movement, recording, session and t_start.
+    labeled=True: the FILES recordings; labeled=False: the UNLABELED ones."""
     data, fs = clean_all(s)
     windows = window_lengths(data, fs, s.window_sec, s.windowing, s.period_method, s.clasp_signal)
     parts = []
@@ -621,9 +509,7 @@ def plot_raw(ex):
 
 
 def plot_cleaning(ex, seconds=10.0):
-    """Before vs after cleaning, first seconds of each movement.
-    Light thin line = signal as recorded; solid line = after resample + filters + trim
-    (it starts later because the start is trimmed)."""
+    """Before vs after cleaning, first seconds of each movement (light = raw, solid = cleaned)."""
     fig, axs = plt.subplots(len(ex), 2, figsize=(15, 3.4 * len(ex)), sharex=True, squeeze=False)
     for i, (label, (name, df)) in enumerate(ex.items()):
         raw = load(recordings()[name][1])
@@ -676,7 +562,7 @@ def plot_box(feat, features, fname, title):
 
 
 def plot_acf_all(ex, fs, report, max_sec=8.0):
-    """ACF of the axis that repeats most clearly (notes: plot_acf). Peaks = repetitions."""
+    """ACF of the axis that repeats most clearly; peaks = repetitions."""
     colors = movement_colors(ex)
     fig, axs = plt.subplots(len(ex), 1, figsize=(11, 2.8 * len(ex)), squeeze=False)
     for ax, (label, (name, df)) in zip(axs[:, 0], ex.items()):
@@ -807,8 +693,8 @@ def main():
             print("\nTop 10 discriminative features:\n", rank.head(10).to_string(index=False))
     else:
         print("\nNo labelled recordings in FILES: only the mixed recordings are used")
-        for old in [args.out, "results/feature_ranking.csv"]:   # don't leave old results that
-            if os.path.exists(old):                     # clustering.py would still use
+        for old in [args.out, "results/feature_ranking.csv"]:   # remove old results that clustering.py would still read
+            if os.path.exists(old):
                 os.remove(old)
 
     # mixed recordings (UNLABELED) -> unlabeled_features.csv

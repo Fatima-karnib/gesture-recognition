@@ -1,20 +1,9 @@
 """
-Token pipeline (pipeline v2). Plan: claude/claude_code_handoff.md (sections 4-5) and claude/token_pipeline_plan.md.
+Motion-token pipeline (Model 2).
 
-A cleaned recording (motion_features: resample, denoise, trim, add_magnitudes) becomes a sequence of tokens:
-every 0.1 s, a 0.5 s piece of signal is squeezed into 8 numbers by an encoder and gets the ID of the nearest of
-24 K-means centres (1..24); pieces where the hand is still get token 0. A 5 s window is then described by how
-often each token (and each token pair) occurs in it, and those descriptions are clustered like the 80 features.
-
-Steps (numbers = the plan's steps; step 1 = cleaning, done by motion_features):
-  2  session_norm               z-score the 8 channels with the mean / std of their session
-  3  active_mask, moving_pieces which samples / pieces move (activity gate)
-  4  pieces                     0.5 s pieces every 0.1 s: 8 channels x 50 samples
-  5  fit_encoder, encode        piece -> 8 numbers (PCA; the autoencoder needs PyTorch and comes later)
-  6  fit_tokens, tokenize       8 numbers -> token ID (K-means, K = 24); still pieces -> 0
-  7  window_starts, descriptor  token shares (+ token-pair shares) per 5 s window, square root
-     fit_reduce                 PCA of the descriptors to 10 numbers
-Nothing in this file looks at labels.
+Every 0.1 s, a 0.5 s piece of the cleaned signal is encoded into 8 numbers and replaced by the ID of its nearest
+K-means centre (a "token"); still pieces get token 0. Each 5 s window is described by its token shares and
+token-pair shares, and these descriptions are clustered. No labels are used.
 """
 
 import numpy as np
@@ -27,13 +16,10 @@ import motion_features as mf
 CHANNELS = mf.CHANNELS          # ax ay az gx gy gz acc_mag gyr_mag
 
 
-# ------------------------------------------------------------ 2. NORMALISE ----
+# ------------------------------------------------------------- NORMALISE ----
 def session_norm(data, sessions):
-    """data = {recording: cleaned DataFrame}, sessions = {recording: session}.
-    z-score each of the 8 channels with the mean and std of ALL cleaned recordings of its session, so that a day
-    where the phone sat differently or the hand moved harder is brought to the same scale. Same idea as week 6's
-    per-session normalisation, but on the signal instead of the features. Uses no labels.
-    Returns ({recording: normalised 8-channel DataFrame}, {session: (mean, std)})."""
+    """z-score each of the 8 channels with the mean and std of its whole session (no labels).
+    Returns ({recording: normalised DataFrame}, {session: (mean, std)})."""
     stats = {}
     for s in sorted(set(sessions.values())):
         both = pd.concat([data[r][CHANNELS] for r in data if sessions[r] == s])
@@ -42,11 +28,9 @@ def session_norm(data, sessions):
     return out, stats
 
 
-# --------------------------------------------------------------- 3. GATE ----
+# ------------------------------------------------------------------ GATE ----
 def motion_ratio(df, fs):
-    """How much the hand moves at each sample, relative to the recording's normal level: the rolling std of
-    gyr_mag over 0.5 s (the plan's rule), divided by its median in the middle 60 % of the recording.
-    1 = as busy as usual for this recording, 0 = no rotation change at all."""
+    """Rolling std of gyr_mag over 0.5 s, divided by its median in the middle 60 % of the recording (1 = usual)."""
     level = df.gyr_mag.rolling(int(0.5 * fs), center=True, min_periods=1).std().to_numpy()
     t = (df.index - df.index[0]).total_seconds().to_numpy()
     mid = (t > 0.2 * t[-1]) & (t < 0.8 * t[-1])
@@ -54,12 +38,22 @@ def motion_ratio(df, fs):
 
 
 def active_mask(df, fs, still_ratio=mf.STILL_RATIO):
-    """True where the hand moves: motion_ratio at or above still_ratio (0.35), the threshold of the stillness
-    test in motion_features (find_movement, motion_level). The level is relative to the recording itself, so
-    this works for recordings that are mostly movement (medleys, gesture files); a file that is all idle would
-    need another reference (decide before Phase B). With a hand-held phone, holding still jitters about as much
-    as slow letters vary, so idle is often not caught (Phase A step 3)."""
+    """True where the hand moves: motion_ratio >= still_ratio (relative to the recording itself)."""
     return motion_ratio(df, fs) >= still_ratio
+
+
+def motion_rms(df, fs, window=0.5):
+    """RMS over `window` s of gyr_mag (rad/s) and acc_mag (m/s^2)."""
+    w = int(round(window * fs))
+    rms = lambda x: x.pow(2).rolling(w, center=True, min_periods=1).mean().pow(0.5).to_numpy()
+    return rms(df.gyr_mag), rms(df.acc_mag)
+
+
+def active_mask_abs(df, fs, max_gyr=0.1, max_acc=0.4):
+    """True where the hand moves, with fixed limits: still = gyro RMS < max_gyr and acc RMS < max_acc.
+    Unlike active_mask, this also works on a recording that is all idle."""
+    gyr, acc = motion_rms(df, fs)
+    return ~((gyr < max_gyr) & (acc < max_acc))
 
 
 def _starts(n_samples, fs, length, step):
@@ -68,31 +62,86 @@ def _starts(n_samples, fs, length, step):
 
 
 def moving_pieces(mask, fs, length=0.5, step=0.1):
-    """One True / False per piece (same pieces as pieces()): True = more than half of its samples move.
-    Still pieces get token 0 and skip the encoder and the K-means."""
+    """True for each piece (same pieces as pieces()) in which more than half of the samples move."""
     n = int(round(length * fs))
     return np.array([mask[i:i + n].mean() > 0.5 for i in _starts(len(mask), fs, length, step)])
 
 
-# ------------------------------------------------------------- 4. PIECES ----
+# ---------------------------------------------------------------- PIECES ----
 def pieces(df, fs, length=0.5, step=0.1):
-    """Cut the (normalised) 8-channel signal into pieces of `length` s, a new one every `step` s.
-    0.5 s is under half of the fastest repetition (1.6 s), so one piece holds part of one stroke.
-    Returns (array pieces x 8 channels x 50 samples, start time of each piece in seconds of the raw file)."""
+    """Cut the 8-channel signal into pieces of `length` s, one every `step` s.
+    Returns (pieces x 8 channels x samples, start time of each piece in s)."""
     n = int(round(length * fs))
     x = df[CHANNELS].to_numpy().T
     starts = _starts(x.shape[1], fs, length, step)
     return np.stack([x[:, i:i + n] for i in starts]), df.index.total_seconds().to_numpy()[starts]
 
 
-# ------------------------------------------------------------ 5. ENCODER ----
-def fit_encoder(P, kind="pca", n_codes=8, seed=0):
-    """Learn piece -> n_codes numbers, on the moving pieces of the fit data only.
-    kind "pca": PCA on the flattened piece (8 x 50 = 400 numbers), i.e. a linear autoencoder; it keeps the 8
-    directions in which the pieces differ most. kind "ae" (denoising autoencoder) needs PyTorch: not yet."""
-    if kind != "pca":
-        raise NotImplementedError("only the PCA encoder exists so far (the autoencoder needs PyTorch)")
-    return PCA(n_components=n_codes, random_state=seed).fit(P.reshape(len(P), -1))
+# --------------------------------------------------------------- ENCODER ----
+def fit_encoder(P, kind="pca", n_codes=8, seed=0, ae=None):
+    """Fit piece -> n_codes numbers on the moving pieces: kind "pca" (PCA of the flat piece) or "ae" (autoencoder)."""
+    if kind == "pca":
+        return PCA(n_components=n_codes, random_state=seed).fit(P.reshape(len(P), -1))
+    if kind == "ae":
+        return fit_autoencoder(P, n_codes, seed, **(ae or {}))
+    raise ValueError(f"unknown encoder {kind!r}")
+
+
+class AutoEncoder:
+    """Trained autoencoder used like a PCA: transform(flattened pieces) -> codes."""
+
+    def __init__(self, encoder, shape):
+        self.encoder, self.shape = encoder, shape
+
+    def transform(self, X):
+        import torch
+        x = torch.from_numpy(np.ascontiguousarray(X, dtype=np.float32).reshape(len(X), *self.shape))
+        with torch.no_grad():
+            return np.concatenate([self.encoder(b).numpy() for b in torch.split(x, 4096)])
+
+
+def _augment(x, rng, rot_deg, scale, noise):
+    """Augmented pieces for the denoising autoencoder: random rotation (same for both sensors), scale and noise."""
+    n = len(x)
+    axis = rng.normal(size=(n, 3)); axis /= np.linalg.norm(axis, axis=1, keepdims=True)
+    angle = np.deg2rad(rng.uniform(-rot_deg, rot_deg, n))
+    K = np.zeros((n, 3, 3))
+    K[:, 0, 1], K[:, 0, 2], K[:, 1, 2] = -axis[:, 2], axis[:, 1], -axis[:, 0]
+    K = K - K.transpose(0, 2, 1)
+    R = np.eye(3) + np.sin(angle)[:, None, None] * K + (1 - np.cos(angle))[:, None, None] * (K @ K)   # Rodrigues' rotation formula
+    out = x.copy()
+    out[:, 0:3] = R @ x[:, 0:3]
+    out[:, 3:6] = R @ x[:, 3:6]
+    out *= rng.uniform(*scale, size=(n, 1, 1))
+    return (out + rng.normal(0, noise, out.shape)).astype(np.float32)
+
+
+def fit_autoencoder(P, n_codes=8, seed=0, epochs=100, lr=1e-3, batch=128, rot_deg=15.0, scale=(0.8, 1.2), noise=0.05):
+    """Train a small 1D-convolutional denoising autoencoder on the moving pieces P (pieces x 8 x 50).
+    Returns an AutoEncoder that keeps only the encoder half."""
+    import torch
+    import torch.nn as nn
+    torch.set_num_threads(1)              # see limu.load_limu
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    C, L = P.shape[1], P.shape[2]
+    L1 = (L - 5) // 2 + 1; L2 = (L1 - 5) // 2 + 1                     # lengths after the two strided convolutions
+    encoder = nn.Sequential(nn.Conv1d(C, 16, 5, stride=2), nn.ReLU(), nn.Conv1d(16, 32, 5, stride=2), nn.ReLU(),
+                            nn.Flatten(), nn.Linear(32 * L2, n_codes))
+    decoder = nn.Sequential(nn.Linear(n_codes, 32 * L2), nn.Unflatten(1, (32, L2)),
+                            nn.ConvTranspose1d(32, 16, 5, stride=2, output_padding=L1 - ((L2 - 1) * 2 + 5)), nn.ReLU(),
+                            nn.ConvTranspose1d(16, C, 5, stride=2, output_padding=L - ((L1 - 1) * 2 + 5)))
+    params = list(encoder.parameters()) + list(decoder.parameters())
+    opt = torch.optim.Adam(params, lr=lr)
+    clean = np.asarray(P, dtype=np.float32)
+    for _ in range(epochs):
+        order = rng.permutation(len(clean))
+        for i in range(0, len(clean), batch):
+            xb = clean[order[i:i + batch]]
+            xa = torch.from_numpy(_augment(xb, rng, rot_deg, scale, noise))
+            loss = nn.functional.mse_loss(decoder(encoder(xa)), torch.from_numpy(xb))
+            opt.zero_grad(); loss.backward(); opt.step()
+    return AutoEncoder(encoder.eval(), (C, L))
 
 
 def encode(encoder, P):
@@ -100,11 +149,9 @@ def encode(encoder, P):
     return encoder.transform(P.reshape(len(P), -1))
 
 
-# ------------------------------------------------------------- 6. TOKENS ----
+# ---------------------------------------------------------------- TOKENS ----
 def fit_tokens(codes, k=24, seed=0, n_init=10):
-    """K-means with k centres on the codes of the moving pieces: each centre is one kind of short movement
-    (a "token"). The centres are then sorted by their first code, so that similar tokens get nearby IDs
-    (only a renaming, it changes no assignment; it makes the token plots easier to read)."""
+    """K-means with k centres on the codes of the moving pieces; centres sorted by their first code."""
     km = KMeans(n_clusters=k, n_init=n_init, random_state=seed).fit(codes)
     km.cluster_centers_ = km.cluster_centers_[np.argsort(km.cluster_centers_[:, 0])]
     return km
@@ -118,24 +165,17 @@ def tokenize(km, codes, moving):
     return tok
 
 
-# --------------------------------------------------------- 7. DESCRIPTOR ----
+# ------------------------------------------------------------ DESCRIPTOR ----
 def window_starts(df, fs, window=5.0, step=1.0):
-    """Start times (s of the raw file) of the windows, exactly as motion_features.extract places them, so the
-    token rows and the 80-feature row R0 are scored on the same windows."""
+    """Window start times (s), placed exactly as in motion_features.extract."""
     n, hop = int(round(window * fs)), int(round(step * fs))
     return df.index.total_seconds().to_numpy()[np.arange(0, len(df) - n + 1, hop)]
 
 
 def descriptor(tokens, t_piece, starts, k=24, window=5.0, piece_len=0.5, pairs=True):
-    """One row per window [t, t + window): only the pieces that lie fully inside it (start in
-    [t, t + window - piece_len]), i.e. the same 5 s of signal that the 80-feature window sees.
-      shares: share of each motion token 1..k among ALL pieces of the window. Still pieces (token 0) are left
-              out, so a window that is half still has shares summing to 0.5. Does not depend on where the
-              window starts inside a repetition.
-      pairs:  share of each token pair X -> Y (X != Y) among the pairs of the window, counted after dropping
-              still pieces and collapsing repeats (A A A B B C -> A B C), so the order of the strokes counts.
-    Square roots of the shares: each block then has length <= 1, so shares and pairs weigh about the same.
-    Returns an array windows x (k, or k + k*k with pairs)."""
+    """One row per window: square roots of the token shares (still pieces left out) and, with pairs=True,
+    of the token-pair shares X -> Y after collapsing repeats (A A B -> A B).
+    Returns an array windows x (k, or k + k*k)."""
     rows = []
     for t in starts:
         w = tokens[(t_piece >= t - 1e-9) & (t_piece <= t + window - piece_len + 1e-9)]

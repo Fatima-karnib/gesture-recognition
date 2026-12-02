@@ -12,21 +12,16 @@ venv/
 .vscode/
 .idea/
 
-# LaTeX build files
+# Reports, LaTeX and PDFs are kept outside the repository
+reports/
+*.pdf
+*.zip
+*.tex
 *.aux
 *.log
 *.out
 *.toc
 *.synctex.gz
-*.fls
-*.fdb_latexmk
-*.bbl
-*.blg
-
-# Compiled reports and archives: rebuild them from the .tex sources
-# (to commit one anyway: git add -f path/to/file.pdf)
-*.pdf
-*.zip
 
 # Generated output: recreate it by running the scripts (see README)
 results/
@@ -34,3 +29,4 @@ results/
 # Local notes, not part of the project
 CLAUDE.md
 RESEARCH_PLAN.md
+claude/

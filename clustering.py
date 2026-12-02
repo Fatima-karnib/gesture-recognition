@@ -1,45 +1,15 @@
 """
-Unsupervised clustering of the motion windows produced by motion_features.py.
+Unsupervised clustering of the windows made by motion_features.py: scale -> (PCA) -> cluster.
 
-Each method is a scikit-learn Pipeline:  scale -> (PCA) -> cluster
-The true movement labels are NOT used for clustering, only afterwards to score
-how well the clusters match them.
+Labels are never used to build the clusters, only to score them (accuracy, ARI, NMI). Label-free scores
+(silhouette, Davies-Bouldin, Calinski-Harabasz, stability) are reported too. Features are z-normalised within
+each recording session first (NORM, --norm); with several sessions a leave-one-session-out test is also run.
+Mixed recordings (UNLABELED in motion_features.py) are clustered on their own.
 
-Scores that use the labels (higher = better):
-  accuracy    share of windows whose cluster matches their real movement
-  ARI, NMI    agreement between clusters and movements (1 = perfect, ~0 = random)
-Scores WITHOUT labels (what you would have with truly unlabelled data):
-  silhouette         how well separated the clusters are (-1..1, higher = better)
-  davies_bouldin     how much each cluster overlaps its closest neighbour (>= 0, lower = better)
-  calinski_harabasz  spread between clusters / spread inside them (>= 0, higher = better)
-  stability          same groups when 80 % subsets are re-clustered? (0..1, higher = better)
-  inertia            K-means only: how tight the clusters are (lower = tighter)
+    python motion_features.py      # creates results/features.csv
+    python clustering.py           # --help lists the options
 
-Before scaling, every feature is z-normalised within its recording session (NORM, --norm), so
-day-to-day differences in size and grip count less. With several sessions in features.csv, a
-leave-one-session-out test is also run: learn the clusters on the other days, test on a new one.
-
-Run:  python motion_features.py   (creates results/features.csv)
-      python clustering.py
-      python clustering.py --algo gmm --dims 5 --exclude "_mean$"
-      python clustering.py --norm none          # no per-session normalisation (weeks 4-5)
-      python clustering.py --help
-Outputs (in results/): clustering_results.csv   scores of this run
-                        clustering_log.csv       one line per run, kept between runs (your history)
-                        plots/8_clustering_3d.png, plots/9_confusion.png
-
-Mixed recordings (UNLABELED in motion_features.py) are clustered ON THEIR OWN: the windows
-of the mixed file are split into k groups of similar windows (no names, no training files);
-k is chosen from the data (best silhouette) unless --k is given.
-Group 1 = the group seen first in the recording. You recognise the movements from the plot.
-Outputs: results/unlabeled_groups.csv, and per mixed recording in results/plots/:
-  11_unlabeled_groups_<recording>.png    signals over time, background = group of each window
-  12_unlabeled_clusters_<recording>.png  silhouette for each k (how k was chosen), and the windows in the
-                                         space the clustering saw, coloured by group
-With features made by motion_features.py --windowing segment, --drop-idle leaves the windows marked idle
-out of the clustering and shows them as group "idle".
-
-To compare many settings at once (window size, filters, algorithms...) use experiments.py.
+Writes results/clustering_results.csv, clustering_log.csv, unlabeled_groups.csv and figures in results/plots/.
 """
 
 import argparse
@@ -70,13 +40,9 @@ LOG_CSV = "results/clustering_log.csv"
 GROUPS_CSV = "results/unlabeled_groups.csv"
 OUT_DIR = "results/plots"
 SEED = 42
-NORM = "session"     # "session" = z-normalise every feature within each recording session before
-                     # the scaler (all sessions together: ARI 0.46 -> 0.79, see reports/week6);
-                     # "none" = as in weeks 4-5. With one session both give the same clusters.
+NORM = "session"     # "session": z-normalise each feature within its session; "none": as in weeks 4-5
 STABILITY_RUNS = 20  # stability(): how many random 80 % subsets are re-clustered
-GROUP_SPAN = "centre"  # plot_groups: where each window's colour goes on the time axis (see group_spans).
-                       # "centre" = around the middle of the window, where its movement is;
-                       # "start" = from its start, one step long (weeks 4-7 reports: colours look half a window early)
+GROUP_SPAN = "centre"  # colour span of each window in plot_groups: "centre" or "start" (weeks 4-7)
 
 # clustering algorithms you can pick with --algo (add your own here)
 ALGORITHMS = {
@@ -94,9 +60,7 @@ BASELINES = [("kmeans", "all", 3), ("kmeans", "pca", 3)]        # always run, fo
 
 
 def select_features(feat, exclude=(), include=(), norm=None):
-    """Split into X (numbers) and y (labels), cleaning bad columns.
-    include / exclude are regex patterns on column names, e.g. "_mean$" or "^g".
-    norm: "session" / "none" (default: NORM), see normalise_sessions."""
+    """Split the feature table into X (numbers) and y (labels); include / exclude are regexes on column names."""
     y = feat["movement"].to_numpy()
     X = feat.drop(columns=NON_FEATURES, errors="ignore").replace([np.inf, -np.inf], np.nan)
     if include:
@@ -113,9 +77,7 @@ def select_features(feat, exclude=(), include=(), norm=None):
 
 
 def normalise_sessions(X, sessions):
-    """z-normalise every feature within each session (mean 0, std 1 per recording day), so a
-    movement done bigger or with another grip on one day is measured against that day's own
-    level. Uses no labels, only which session each window comes from."""
+    """z-normalise every feature within each session (uses only the session of each window, no labels)."""
     g = X.groupby(sessions.to_numpy())
     return (X - g.transform("mean")) / g.transform("std").replace(0, 1).fillna(1)
 
@@ -130,8 +92,7 @@ def make_pipeline(algo="kmeans", space="pca", dims=3, scaler="minmax", k=3):
 
 
 def match_clusters(y, labels):
-    """Clusters are just numbers (0, 1, 2...). Give each one the name of the movement
-    it overlaps most (one movement per cluster), so they can be compared with y."""
+    """Name each cluster after the movement it overlaps most (one movement per cluster)."""
     table = pd.crosstab(labels, y)                         # rows = clusters, cols = movements
     rows, cols = linear_sum_assignment(-table.to_numpy())  # best one-to-one matching
     names = dict(zip(table.index[rows], table.columns[cols]))
@@ -139,8 +100,7 @@ def match_clusters(y, labels):
 
 
 def label_free_scores(Z, labels):
-    """The scores that need NO labels, in the space the clustering saw. No single one is right
-    for every data set (Arbelaitz et al. 2013), so several are shown."""
+    """Scores that need no labels, computed in the space the clustering saw."""
     if len(set(labels)) < 2:
         return {"silhouette": np.nan, "davies_bouldin": np.nan, "calinski_harabasz": np.nan}
     return {"silhouette": silhouette_score(Z, labels),
@@ -176,10 +136,8 @@ def evaluate(feat, algo="kmeans", space="pca", dims=3, scaler="minmax",
 
 
 def stability(X, algo="kmeans", space="pca", dims=3, scaler="minmax", k=3, runs=None, frac=0.8):
-    """Label-free check that the clusters are real and not luck (Ben-Hur et al. 2002): cluster
-    `runs` random subsets of 80 % of the windows and compare each with the clustering of all
-    windows (ARI on the windows they share). 1 = the same groups every time.
-    A coarse split (small k) is often stable too, so read it together with the other scores."""
+    """Label-free stability (Ben-Hur et al. 2002): mean ARI between the clustering of all windows and of
+    `runs` random 80 % subsets (1 = the same groups every time)."""
     rng = np.random.default_rng(SEED)
     ref = make_pipeline(algo, space, dims, scaler, k).fit_predict(X)
     sims = []
@@ -192,11 +150,8 @@ def stability(X, algo="kmeans", space="pca", dims=3, scaler="minmax", k=3, runs=
 
 def leave_one_session_out(feat, algo="kmeans", space="pca", dims=3, scaler="minmax",
                           exclude=(), include=(), norm=None):
-    """The honest test on a NEW recording day (Hammerla & Ploetz 2015): for each session, learn
-    the clusters on all the OTHER sessions, then put every window of the left-out session in the
-    nearest cluster centre. A cluster is named after the movement it holds most of in the
-    training sessions (labels are used only for that and for scoring). Only movements that also
-    occur in training can be scored. Returns one row per left-out session."""
+    """New-day test: for each session, learn the clusters on the other sessions and put the left-out windows
+    in the nearest centre (clusters named after their main training movement). One row per left-out session."""
     X, y = select_features(feat, exclude, include, norm)
     session = feat["session"].to_numpy()
     rows = []
@@ -226,7 +181,7 @@ def leave_one_session_out(feat, algo="kmeans", space="pca", dims=3, scaler="minm
 
 
 def log_run(scores, args):
-    """Append this run to clustering_log.csv, so you can follow your results over time."""
+    """Append this run to clustering_log.csv."""
     row = pd.DataFrame([{"time": datetime.now().strftime("%Y-%m-%d %H:%M"), "features_file": args.features,
                          "scaler": args.scaler, "norm": args.norm, "exclude": " ".join(args.exclude),
                          "include": " ".join(args.include), **scores}])
@@ -237,8 +192,7 @@ def log_run(scores, args):
 
 # ------------------------------------------------------------ PLOTTING ------
 def plot_3d(X, y, pred, title, fname, scaler="minmax"):
-    """Windows in 3D: true movement vs cluster, errors marked x. Scaled with the same scaler as the
-    clustering, then PCA 3D (= the space K-means on pca-3D sees)."""
+    """Windows in 3D (PCA): true movement vs cluster, errors marked x."""
     Z = PCA(n_components=3).fit_transform(SCALERS[scaler]().fit_transform(X))
     colors = movement_colors(set(y) | set(pred))
     fig = plt.figure(figsize=(13, 6))
@@ -263,8 +217,7 @@ def plot_confusion(y, pred, title, fname):
 
 
 def choose_k(X, a, ks=range(2, 7)):
-    """Number of groups WITHOUT labels: the k whose clusters are best separated (silhouette).
-    Returns (best k, {k: silhouette})."""
+    """Number of groups without labels: the k with the best silhouette. Returns (best k, {k: silhouette})."""
     scores = {}
     for k in ks:
         if k >= len(X):
@@ -290,25 +243,24 @@ def k_scores(X, a, ks=range(2, 7)):
 
 
 def cluster_unlabeled(path, a, k=None):
-    """Cluster each mixed recording on its own and show where each group occurs (plot_groups).
-    k = number of different movements in the recording; None = chosen with choose_k.
-    Returns {recording: what plot_clusters needs}; main() draws those figures (the reports ignore them)."""
+    """Cluster each mixed recording on its own (k given, or chosen with choose_k).
+    Returns {recording: what plot_clusters needs}."""
     new = pd.read_csv(path)
     data, _ = clean_all(Settings())         # cleaned signals, only for the plot
     out, found = [], {}
     print(f"\nMixed recordings ({path}):")
     for rec, g in new.groupby("recording", sort=False):
-        if rec not in data:     # the features file is older than the UNLABELED list in motion_features.py
+        if rec not in data:     # features file older than the UNLABELED list
             print(f"  {rec}: no longer in UNLABELED -> skipped (run motion_features.py to refresh {path})")
             continue
-        # --drop-idle (the reports' option classes do not have it): idle windows are not clustered
+        # --drop-idle: idle windows are not clustered
         idle = g[g.idle] if getattr(a, "drop_idle", False) and "idle" in g else g.iloc[:0]
         g = g.drop(idle.index)
         if len(g) <= (k or 2):
             print(f"  {rec}: only {len(g)} windows, not enough to split -> skipped")
             continue
         X, _ = select_features(g, a.exclude, a.include)
-        best, scores = choose_k(X, a)       # also with --k, for the left panel of plot_clusters
+        best, scores = choose_k(X, a)       # also with --k, for plot_clusters
         n = k or best
         if k is None:
             print(f"  {rec}: {n} groups chosen without labels (silhouette per k: "
@@ -323,7 +275,7 @@ def cluster_unlabeled(path, a, k=None):
         sil = silhouette_score(Z, labels)
         found[rec] = dict(Z=Z, groups=g.group.to_numpy(), t_start=g.t_start.to_numpy(),
                           silhouettes=scores, k=n, silhouette=sil)
-        if len(idle):       # they still show in the csv and in plot_groups, as their own group
+        if len(idle):       # they still show, as their own group
             g = pd.concat([g, idle[["recording", "t_start"]].assign(group="idle")]).sort_values("t_start")
         print(f"  {rec}: silhouette {sil:.2f} (how clearly the groups differ, -1..1)")
         block = (g.group != g.group.shift()).cumsum()            # consecutive windows, same group
@@ -343,12 +295,8 @@ def group_colors(groups):
 
 
 def group_spans(t_start, window_sec=None):
-    """Where each window is coloured on the time axis -> [(from, to), ...] in seconds.
-    Windows overlap, so each one gets one step (the time between window starts) of the axis:
-      GROUP_SPAN "centre" (needs window_sec): the step around the window's middle, so the colour sits where
-        the window's movement is; the first and last windows reach the start / end of the part analysed;
-      "start", or window_sec unknown: the first step of the window (the colour then looks about half a
-        window early, e.g. 1 s with 4 s windows and 50 % overlap)."""
+    """Time span coloured for each window, [(from, to), ...] in s: one step around the window's middle
+    ("centre") or its first step ("start")."""
     t = np.asarray(t_start, float)
     step = float(np.median(np.diff(t))) if len(t) > 1 else (window_sec or 1.0)
     if GROUP_SPAN == "start" or window_sec is None:
@@ -381,10 +329,7 @@ def plot_groups(rec, g, df, window_sec=None):
 
 
 def plot_clusters(rec, Z, groups, t_start, silhouettes, k, silhouette):
-    """How the groups of one mixed recording were found -> 12_unlabeled_clusters_<rec>.png
-    Left: silhouette for each number of groups k (choose_k keeps the highest); star = the k used.
-    Right: the windows in the space the clustering saw (its first two directions), coloured by group as in
-    plot_groups, joined in time order, labelled with their start time (s). Groups far apart = clear groups."""
+    """Figure 12 for one mixed recording: silhouette per k (left), windows in 2D coloured by group (right)."""
     P = PCA(n_components=2).fit_transform(Z)    # 2D view; for pca-3D this is its first two axes
     fig, (left, right) = plt.subplots(1, 2, figsize=(14, 5.5), gridspec_kw={"width_ratios": [1, 1.7]})
 
@@ -481,8 +426,7 @@ def main():
         feat = pd.read_csv(a.features)
         cluster_labelled(feat, a)
     if mixed:
-        # k = number of different movements you did in the mixed recording
-        # (--k; default: chosen per recording from the data, without labels)
+        # k = number of movements in the mixed recording (--k), otherwise chosen from the data
         found = cluster_unlabeled(a.unlabeled, a, a.k)
         for rec, r in found.items():
             plot_clusters(rec, **r)
